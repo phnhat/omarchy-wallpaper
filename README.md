@@ -150,7 +150,7 @@ The panel saves settings on the widget's entry in
 
 Downloaded wallpapers are deleted once they haven't been on screen for the
 **Keep downloads for** period (7 days by default). Cleanup runs every hour and
-after each new wallpaper, and at most 20 are kept regardless of age. The
+after each new wallpaper, and at most 10 are kept regardless of age. The
 wallpaper on screen is never deleted. **Clear now** deletes all the others
 right away. From a terminal, run `wallhaven-fetch clean <days>` from the plugin
 folder (`0` deletes all but the current one).

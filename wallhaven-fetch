@@ -18,7 +18,7 @@
 #
 #   wallhaven-fetch clean <days>
 #       Deletes downloaded wallpapers last used more than <days> days ago
-#       (0 = all of them), keeps at most 20, never deletes the one on screen,
+#       (0 = all of them), keeps at most 10, never deletes the one on screen,
 #       and prints {"count":N,"bytes":N} for what is left.
 #
 #   wallhaven-fetch set-key      Reads an API key from stdin and stores it
@@ -39,7 +39,7 @@ DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-wallhaven"
 KEY_FILE="$CONFIG_DIR/apikey"
 HISTORY_FILE="$STATE_DIR/history"
 CURRENT_FILE="$STATE_DIR/current.json"
-KEEP_FILES=20        # downloaded wallpapers kept on disk
+KEEP_FILES=10        # downloaded wallpapers kept on disk
 KEEP_HISTORY=300     # ids remembered to avoid repeats
 TAG_CACHE_FILE="$STATE_DIR/tag-categories"
 TAG_CACHE_DAYS=30    # how long a tag's wallpaper categories are trusted

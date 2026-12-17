@@ -14,7 +14,7 @@ new one now, a link to its wallhaven page, and these settings:
 | Auto change   | on / off                                                       | on         |
 | Pause while away | skip changes after 5 minutes without input                  | on         |
 | Change every  | 1 minute – 24 hours                                            | 1 hour     |
-| Categories    | General, Anime, People (any combination)                       | General    |
+| Categories    | any number of wallhaven tags, found by searching (see below)   | any        |
 | Purity        | SFW, Sketchy, NSFW (any combination)                           | SFW        |
 | Toplist range | last day, 3 days, week, month, 3 months, 6 months, year        | last month |
 | Keep downloads for | 1, 3, 7, 14, or 30 days                                   | 7 days     |
@@ -22,6 +22,20 @@ new one now, a link to its wallhaven page, and these settings:
 
 The panel also shows how many downloaded wallpapers are on disk and their
 total size, with a **Clear now** button.
+
+### Categories
+
+Type in **Search categories** (e.g. `nature`, `space`, `cyberpunk`, `cars`)
+to search wallhaven's tags; the results show each tag's wallhaven category
+and how many wallpapers it has. Click a result (or press **Enter** for the
+top one) to add it, and click it again or its chip to take it out. Pick as
+many as you like: each new wallpaper then comes from one of them, picked at
+random. With none picked, wallpapers come from anywhere. Changing the
+categories applies from the next wallpaper on; press **N** for one now.
+
+Tags outside your purity filter are left out of the results. A small tag
+may have nothing in the toplist range; it then falls back to its most
+favorited wallpapers of all time.
 
 ## Requirements
 
@@ -34,7 +48,7 @@ total size, with a **Clear now** button.
 ## Install
 
 ```sh
-omarchy plugin add https://github.com/edwinkrisnha/omarchy-wallpaper.git --enable
+omarchy plugin add https://github.com/phnhat/omarchy-wallpaper.git --enable
 ```
 
 Auto change is on by default, so the first wallpaper arrives within about 15
@@ -82,7 +96,7 @@ The panel saves settings on the widget's entry in
 | `enabled`         | boolean                                      | `true`        |
 | `pauseWhenAway`   | boolean                                      | `true`        |
 | `intervalMinutes` | number, 1–1440                               | `60`          |
-| `categories`      | list of `general`, `anime`, `people`         | `["general"]` |
+| `tags`            | list of `{"id": <tag id>, "name": "<name>"}`, at most 50 | `[]` (any) |
 | `purity`          | list of `sfw`, `sketchy`, `nsfw`             | `["sfw"]`     |
 | `range`           | `1d` `3d` `1w` `1M` `3M` `6M` `1y`           | `"1M"`        |
 | `keepDays`        | `1` `3` `7` `14` `30`                        | `7`           |
@@ -92,7 +106,12 @@ The panel saves settings on the widget's entry in
 - `wallhaven-fetch` queries the Wallhaven search API
   (`sorting=toplist&topRange=<range>`), picks a random wallpaper from a random
   page while skipping the last 300 it showed, downloads it, and sets it with
-  `omarchy theme bg set`.
+  `omarchy theme bg set`. With categories picked, it searches one of them at
+  random by exact tag (`q=id:<tag>`), falling back to that tag's all-time
+  favorites, then to another tag (at most 3), when the toplist has nothing new.
+- The API has no tag search, so the category search reads wallhaven's tag
+  search page (`https://wallhaven.cc/tag/search?q=...`) through
+  `wallhaven-fetch tags <term>`, a moment after you stop typing.
 - Only image URLs on `https://w.wallhaven.cc/full/` are accepted. Downloads are
   HTTPS-only, capped at 60 MB, and must be a real JPEG or PNG. Nothing
   downloaded is ever executed.
@@ -132,10 +151,12 @@ folder (`0` deletes all but the current one).
 - The API key is stored in its own file with mode `0600`, never in
   `shell.json`, and is sent as an `X-API-Key` header through curl's stdin
   config, so it never appears on a command line.
-- The key is sent only to the search API (`https://wallhaven.cc/api/v1/search`).
+- The key is sent only to the search API (`https://wallhaven.cc/api/v1/search`);
+  the tag search page is fetched without it.
   Image downloads are unauthenticated, and no request follows redirects, so
   the key can't be forwarded to another host.
-- Text from the Wallhaven API is validated before use and shown as plain text.
+- Text from the Wallhaven API and tag search is validated before use and
+  shown as plain text.
 - NSFW is off by default and only works with your own API key.
 
 ## Removal

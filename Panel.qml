@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -18,6 +19,9 @@ Item {
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   // ── Settings (inline keys on this widget's entry in shell.json) ──────
+  // Wallhaven's own three categories, only to label the current wallpaper:
+  // the filter is `tags` (any number of wallhaven tags), and searches cover
+  // all three.
   readonly property var categoryKeys: ["general", "anime", "people"]
   readonly property var purityKeys: ["sfw", "sketchy", "nsfw"]
   readonly property var rangeKeys: ["1d", "3d", "1w", "1M", "3M", "6M", "1y"]
@@ -47,8 +51,29 @@ Item {
     return out.length > 0 ? out : fallback
   }
 
+  // Chosen tags as [{ id, name }]; empty means wallpapers from any tag.
+  readonly property int maxTags: 50
+  function settingTags() {
+    var v = setting("tags", [])
+    if (typeof v === "string") {
+      try { v = JSON.parse(v) } catch (e) { v = [] }
+    }
+    if (!Array.isArray(v)) return []
+    var out = [], seen = {}
+    for (let i = 0; i < v.length && out.length < maxTags; i++) {
+      let t = v[i]
+      if (!t || typeof t !== "object") continue
+      let id = Number(t.id)
+      if (!Number.isInteger(id) || id <= 0 || id > 9999999999 || seen[id]) continue
+      seen[id] = true
+      let name = String(t.name || "").replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 80)
+      out.push({ id: id, name: name !== "" ? name : "#" + id })
+    }
+    return out
+  }
+
   readonly property bool autoEnabled: settingBool("enabled", true)
-  readonly property var categories: settingList("categories", ["general"], categoryKeys)
+  readonly property var tags: settingTags()
   readonly property var purity: settingList("purity", ["sfw"], purityKeys)
   readonly property string range: {
     var r = String(setting("range", "1M"))
@@ -88,6 +113,27 @@ Item {
     }
     if (next.length === 0) return
     saveSetting(key, next)
+  }
+
+  function hasTag(id) {
+    for (let i = 0; i < tags.length; i++)
+      if (tags[i].id === id) return true
+    return false
+  }
+
+  // Adds a tag to the filter, or takes it out if it's already there.
+  function toggleTag(tag) {
+    var next = [], found = false
+    for (let i = 0; i < tags.length; i++) {
+      if (tags[i].id === tag.id) found = true
+      else next.push({ id: tags[i].id, name: tags[i].name })
+    }
+    if (!found) {
+      // The hint under Categories says so when it's full.
+      if (next.length >= maxTags) return
+      next.push({ id: tag.id, name: tag.name })
+    }
+    saveSetting("tags", next)
   }
 
   function commitInterval(index) {
@@ -189,6 +235,8 @@ Item {
         resolution: /^[0-9]{2,5}x[0-9]{2,5}$/.test(c.resolution) ? c.resolution : "",
         category: root.categoryKeys.indexOf(c.category) >= 0 ? c.category : "",
         purity: root.purityKeys.indexOf(c.purity) >= 0 ? c.purity : "",
+        // The tag it was picked for, when a tag filter is on.
+        tag: typeof c.tag === "string" ? c.tag.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 80) : "",
         time: Math.max(0, Number(c.time) || 0)
       }
     } catch (e) {
@@ -246,6 +294,7 @@ Item {
     let t = function(ms) { return ms > 0 ? new Date(ms).toTimeString().slice(0, 8) : "" }
     return JSON.stringify({
       stateLoaded: root.stateLoaded, enabled: root.autoEnabled, intervalMinutes: root.intervalMinutes,
+      tags: root.tags.map(function(t) { return t.name }),
       lastChange: t(root.lastChangeMs), due: t(root.dueMs), now: t(Date.now()),
       busy: root.busy, locked: root.locked, away: root.away, offline: root.offline,
       lastFail: t(root.lastFailMs), error: root.errorText
@@ -265,8 +314,12 @@ Item {
   function next() {
     if (nextProc.running) return
     root.errorText = ""
-    nextProc.command = ["/usr/bin/timeout", "180", "/usr/bin/bash", root.helperPath, "next",
-      root.bits(root.categories, root.categoryKeys), root.bits(root.purity, root.purityKeys), root.range]
+    // All three wallhaven categories: the chosen tags (if any) do the filtering.
+    var command = ["/usr/bin/timeout", "180", "/usr/bin/bash", root.helperPath, "next",
+      "111", root.bits(root.purity, root.purityKeys), root.range]
+    if (root.tags.length > 0)
+      command.push(root.tags.map(function(t) { return String(t.id) }).join(","))
+    nextProc.command = command
     nextProc.running = true
   }
 
@@ -341,6 +394,129 @@ Item {
 
   Component.onCompleted: hasKeyProc.running = true
 
+  // ── Category (tag) search ────────────────────────────────────────────
+  // Runs a moment after typing stops. One search at a time: when it ends
+  // and the text has moved on, the next one starts. Results are kept per
+  // term, so backspacing doesn't search again.
+  readonly property int minSearchLength: 2
+  property string searchedTerm: ""    // the term searchResults belong to
+  property var searchResults: []
+  property string searchError: ""
+  property var searchCache: ({})
+  property int searchCacheSize: 0
+  readonly property string searchTerm: categoryField.text.trim()
+  // Tags outside the purity filter would bring no (or few) wallpapers.
+  readonly property var visibleResults: searchResults.filter(function(t) {
+    return root.purity.indexOf(t.purity) >= 0
+  })
+  readonly property bool resultsCurrent: searchedTerm !== "" && searchedTerm === searchTerm
+
+  readonly property string searchStatus: {
+    if (searchTerm.length < minSearchLength) return ""
+    if (!resultsCurrent) return visibleResults.length > 0 ? "" : strings.t("categories.searching")
+    if (searchError !== "") return searchError
+    if (searchResults.length === 0) return strings.t("categories.none").arg(searchTerm)
+    if (visibleResults.length === 0) return strings.t("categories.hiddenByPurity")
+    return ""
+  }
+
+  function parseTags(text) {
+    var out = []
+    try {
+      let list = JSON.parse(String(text).slice(0, 65536))
+      if (!Array.isArray(list)) return out
+      for (let i = 0; i < list.length && out.length < 30; i++) {
+        let t = list[i]
+        if (!t || typeof t !== "object") continue
+        let id = Number(t.id)
+        if (!Number.isInteger(id) || id <= 0 || id > 9999999999) continue
+        if (typeof t.name !== "string" || t.name === "") continue
+        if (root.purityKeys.indexOf(t.purity) < 0) continue
+        out.push({
+          id: id,
+          name: t.name.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 80),
+          category: typeof t.category === "string" ? t.category.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 40) : "",
+          count: Math.max(0, Math.round(Number(t.count) || 0)),
+          purity: t.purity
+        })
+      }
+    } catch (e) {}
+    return out
+  }
+
+  function runSearch() {
+    var term = root.searchTerm
+    if (term.length < root.minSearchLength) {
+      root.searchedTerm = ""
+      root.searchResults = []
+      root.searchError = ""
+      return
+    }
+    if (term === root.searchedTerm && root.searchError === "") return
+    if (root.searchCache[term] !== undefined) {
+      root.searchedTerm = term
+      root.searchResults = root.searchCache[term]
+      root.searchError = ""
+      return
+    }
+    if (tagSearchProc.running) return
+    tagSearchProc.term = term
+    tagSearchProc.command = ["/usr/bin/timeout", "30", "/usr/bin/bash", root.helperPath, "tags", term]
+    tagSearchProc.running = true
+  }
+
+  // While searching, keeps the search field and what opens under it in
+  // view: the panel can be taller than the screen.
+  function revealSearch() {
+    if (!root.opened || !categoryField.activeFocus) return
+    var last = resultsList.visible ? resultsList : searchStatusText.visible ? searchStatusText : categoryField
+    panelFlick.reveal(categoryField.mapToItem(column, 0, 0).y - Style.space(4),
+      last.mapToItem(column, 0, last.height).y + Style.space(4))
+  }
+
+  function clearSearch() {
+    searchDebounce.stop()
+    categoryField.text = ""
+    root.searchedTerm = ""
+    root.searchResults = []
+    root.searchError = ""
+  }
+
+  Timer {
+    id: searchDebounce
+    interval: 350
+    onTriggered: root.runSearch()
+  }
+
+  Process {
+    id: tagSearchProc
+    property string term: ""
+    stdout: StdioCollector { id: tagSearchOut }
+    stderr: StdioCollector { id: tagSearchErr }
+    onExited: function(exitCode) {
+      let term = tagSearchProc.term
+      if (exitCode === 0) {
+        let results = root.parseTags(String(tagSearchOut.text || "").trim())
+        if (root.searchCacheSize >= 100) {
+          root.searchCache = ({})
+          root.searchCacheSize = 0
+        }
+        root.searchCache[term] = results
+        root.searchCacheSize++
+        root.searchedTerm = term
+        root.searchResults = results
+        root.searchError = ""
+      } else {
+        let m = /^error:([a-z-]+)/m.exec(String(tagSearchErr.text || ""))
+        root.searchedTerm = term
+        root.searchResults = []
+        root.searchError = strings.t(m && m[1] === "offline" ? "categories.offline" : "categories.failed")
+      }
+      // The text moved on while this search ran.
+      if (root.searchTerm !== term) Qt.callLater(root.runSearch)
+    }
+  }
+
   // ── Download cleanup ─────────────────────────────────────────────────
   // Hourly, and right after each new wallpaper: delete downloads not on
   // screen for `keepDays` days. `days` 0 clears everything but the current one.
@@ -386,12 +562,14 @@ Item {
   function open() {
     root.opened = true
     root.nowMs = Date.now()
+    panelFlick.contentY = 0
     Qt.callLater(function() { if (root.opened) panelKeys.forceActiveFocus() })
   }
 
   function close() {
     root.opened = false
     keyField.text = ""
+    root.clearSearch()
   }
 
   function toggle() {
@@ -460,355 +638,530 @@ Item {
     contentWidth: popupPanel.fittedContentWidth(Style.space(460))
     contentHeight: popupPanel.fittedContentHeight(column.implicitHeight)
 
-    Column {
-      id: column
-      anchors.left: parent.left
-      anchors.right: parent.right
-      spacing: Style.space(10)
+    // Scrolls when the panel is taller than the screen leaves room for,
+    // e.g. with category search results open on a 1080p screen.
+    Flickable {
+      id: panelFlick
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: column.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
+      interactive: contentHeight > height
+      QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
 
-      Item {
-        id: panelKeys
-        width: 0
-        height: 0
-        Keys.onPressed: function(event) {
-          if (event.key === Qt.Key_Escape) {
-            root.close()
-            event.accepted = true
-          } else if (event.key === Qt.Key_N || event.key === Qt.Key_Space) {
-            root.next()
-            event.accepted = true
-          }
-        }
+      // Scrolls just enough to show column y `top` to `bottom`, keeping
+      // `top` in view when both don't fit.
+      function reveal(top, bottom) {
+        var maxY = Math.max(0, contentHeight - height)
+        var y = contentY
+        if (bottom > y + height) y = bottom - height
+        if (top < y) y = top
+        contentY = Math.max(0, Math.min(maxY, y))
       }
 
-      PanelHero {
-        width: parent.width
-        title: strings.t("title")
-        meta: root.statusText
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-        iconComponent: Component {
-          Text {
-            textFormat: Text.PlainText
-            text: "󰸉"
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.display
+      Column {
+        id: column
+        width: panelFlick.width
+        spacing: Style.space(10)
+
+        Item {
+          id: panelKeys
+          width: 0
+          height: 0
+          Keys.onPressed: function(event) {
+            if (event.key === Qt.Key_Escape) {
+              root.close()
+              event.accepted = true
+            } else if (event.key === Qt.Key_N || event.key === Qt.Key_Space) {
+              root.next()
+              event.accepted = true
+            }
           }
         }
-        trailingControl: Component {
-          Row {
-            spacing: Style.space(2)
 
-            PanelActionButton {
-              iconText: "󰑐"
-              tooltipText: strings.t("action.next")
-              foreground: root.foreground
-              enabled: !root.busy
-              onClicked: root.next()
+        PanelHero {
+          width: parent.width
+          title: strings.t("title")
+          meta: root.statusText
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          iconComponent: Component {
+            Text {
+              textFormat: Text.PlainText
+              text: "󰸉"
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.display
             }
+          }
+          trailingControl: Component {
+            Row {
+              spacing: Style.space(2)
 
-            PanelActionButton {
-              visible: root.current !== null
-              iconText: "\uf08e"
-              tooltipText: strings.t("action.open")
-              foreground: root.foreground
-              onClicked: {
-                Qt.openUrlExternally("https://wallhaven.cc/w/" + root.current.id)
-                root.close()
+              PanelActionButton {
+                iconText: "󰑐"
+                tooltipText: strings.t("action.next")
+                foreground: root.foreground
+                enabled: !root.busy
+                onClicked: root.next()
+              }
+
+              PanelActionButton {
+                visible: root.current !== null
+                iconText: "\uf08e"
+                tooltipText: strings.t("action.open")
+                foreground: root.foreground
+                onClicked: {
+                  Qt.openUrlExternally("https://wallhaven.cc/w/" + root.current.id)
+                  root.close()
+                }
               }
             }
           }
         }
-      }
 
-      // ── Current wallpaper ──
-      Rectangle {
-        width: parent.width
-        height: Math.round(width * 9 / 16)
-        radius: Style.cornerRadius
-        color: Util.alpha(root.foreground, 0.06)
-        clip: true
+        // ── Current wallpaper ──
+        Rectangle {
+          width: parent.width
+          height: Math.round(width * 9 / 16)
+          radius: Style.cornerRadius
+          color: Util.alpha(root.foreground, 0.06)
+          clip: true
 
-        SizedImage {
-          anchors.fill: parent
-          crop: true
-          url: root.current ? "file://" + root.current.file : ""
-          visible: root.current !== null
+          SizedImage {
+            anchors.fill: parent
+            crop: true
+            url: root.current ? "file://" + root.current.file : ""
+            visible: root.current !== null
+          }
+
+          PlainText {
+            anchors.centerIn: parent
+            visible: root.current === null
+            text: root.busy ? strings.t("status.fetching") : strings.t("preview.none")
+            color: root.muted
+          }
+
+          Rectangle {
+            anchors.fill: parent
+            visible: root.busy && root.current !== null
+            color: Util.alpha(Commons.Color.popups.background, 0.55)
+            PlainText {
+              anchors.centerIn: parent
+              text: strings.t("status.fetching")
+            }
+          }
         }
 
         PlainText {
-          anchors.centerIn: parent
-          visible: root.current === null
-          text: root.busy ? strings.t("status.fetching") : strings.t("preview.none")
+          width: parent.width
+          visible: root.current !== null
+          horizontalAlignment: Text.AlignHCenter
           color: root.muted
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+          text: root.current
+            ? [root.current.id, root.current.resolution,
+               root.current.tag !== "" ? root.current.tag
+                 : root.current.category !== "" ? strings.t("category." + root.current.category) : "",
+               root.current.purity !== "" ? strings.t("purity." + root.current.purity) : ""]
+                .filter(function(s) { return s !== "" }).join("  ·  ")
+            : ""
         }
 
-        Rectangle {
-          anchors.fill: parent
-          visible: root.busy && root.current !== null
-          color: Util.alpha(Commons.Color.popups.background, 0.55)
-          PlainText {
-            anchors.centerIn: parent
-            text: strings.t("status.fetching")
-          }
-        }
-      }
-
-      PlainText {
-        width: parent.width
-        visible: root.current !== null
-        horizontalAlignment: Text.AlignHCenter
-        color: root.muted
-        font.pixelSize: Style.font.caption
-        elide: Text.ElideRight
-        text: root.current
-          ? [root.current.id, root.current.resolution,
-             root.current.category !== "" ? strings.t("category." + root.current.category) : "",
-             root.current.purity !== "" ? strings.t("purity." + root.current.purity) : ""]
-              .filter(function(s) { return s !== "" }).join("  ·  ")
-          : ""
-      }
-
-      PlainText {
-        width: parent.width
-        visible: root.errorText !== ""
-        text: root.errorText
-        color: Commons.Color.urgent
-        wrapMode: Text.WordWrap
-      }
-
-      // ── Rotation ──
-      PanelSectionHeader {
-        width: parent.width
-        text: strings.t("section.rotation")
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-      }
-
-      SettingRow {
-        label: strings.t("setting.enabled")
-        description: strings.t("setting.enabledHint")
-
-        ToggleSwitch {
-          checked: root.autoEnabled
-          foreground: root.foreground
-          onToggled: root.saveSetting("enabled", !root.autoEnabled)
-        }
-      }
-
-      SettingRow {
-        label: strings.t("setting.pauseWhenAway")
-        description: strings.t("setting.pauseWhenAwayHint")
-        opacity: root.autoEnabled ? 1 : 0.5
-
-        ToggleSwitch {
-          checked: root.pauseWhenAway
-          foreground: root.foreground
-          onToggled: root.saveSetting("pauseWhenAway", !root.pauseWhenAway)
-        }
-      }
-
-      Column {
-        width: parent.width
-        spacing: Style.space(6)
-        opacity: root.autoEnabled ? 1 : 0.5
-
-        Item {
+        PlainText {
           width: parent.width
-          implicitHeight: intervalLabel.implicitHeight
+          visible: root.errorText !== ""
+          text: root.errorText
+          color: Commons.Color.urgent
+          wrapMode: Text.WordWrap
+        }
+
+        // ── Rotation ──
+        PanelSectionHeader {
+          width: parent.width
+          text: strings.t("section.rotation")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+        }
+
+        SettingRow {
+          label: strings.t("setting.enabled")
+          description: strings.t("setting.enabledHint")
+
+          ToggleSwitch {
+            checked: root.autoEnabled
+            foreground: root.foreground
+            onToggled: root.saveSetting("enabled", !root.autoEnabled)
+          }
+        }
+
+        SettingRow {
+          label: strings.t("setting.pauseWhenAway")
+          description: strings.t("setting.pauseWhenAwayHint")
+          opacity: root.autoEnabled ? 1 : 0.5
+
+          ToggleSwitch {
+            checked: root.pauseWhenAway
+            foreground: root.foreground
+            onToggled: root.saveSetting("pauseWhenAway", !root.pauseWhenAway)
+          }
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+          opacity: root.autoEnabled ? 1 : 0.5
+
+          Item {
+            width: parent.width
+            implicitHeight: intervalLabel.implicitHeight
+
+            PlainText {
+              id: intervalLabel
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(4)
+              text: strings.t("setting.interval")
+              font.pixelSize: Style.font.subtitle
+            }
+            PlainText {
+              anchors.right: parent.right
+              anchors.baseline: intervalLabel.baseline
+              text: root.formatInterval(root.intervalSteps[Math.round(intervalSlider.liveValue)] || root.intervalMinutes)
+              color: root.muted
+            }
+          }
+
+          PanelSlider {
+            id: intervalSlider
+            width: parent.width
+            bar: root.bar
+            minimum: 0
+            maximum: root.intervalSteps.length - 1
+            step: 1
+            integer: true
+            value: root.nearestStep(root.intervalMinutes)
+            // Remember where the drag is, and save it however the drag ends:
+            // PanelSlider only emits released() on a clean mouse-up (and per
+            // wheel step); if the drag is cancelled, e.g. the layer-shell
+            // window loses the pointer grab, it snaps back and emits nothing.
+            property int pendingIndex: -1
+            onMoved: function(v) { pendingIndex = Math.round(v) }
+            onReleased: function(v) {
+              pendingIndex = -1
+              root.commitInterval(Math.round(v))
+            }
+            // A normal mouse-up clears `dragging` just before it emits
+            // released(), so check one turn later, once released() has run.
+            onDraggingChanged: if (!dragging) Qt.callLater(function() {
+              if (intervalSlider.dragging || intervalSlider.pendingIndex < 0) return
+              let i = intervalSlider.pendingIndex
+              intervalSlider.pendingIndex = -1
+              root.commitInterval(i)
+            })
+          }
+        }
+
+        // ── Filters ──
+        PanelSectionHeader {
+          width: parent.width
+          text: strings.t("section.filters")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+        }
+
+        // Categories: any number of wallhaven tags, found by searching. With
+        // none chosen, wallpapers come from anywhere.
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(categoriesLabel.implicitHeight, clearTagsButton.implicitHeight)
+
+            PlainText {
+              id: categoriesLabel
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t("setting.categories")
+              font.pixelSize: Style.font.subtitle
+            }
+
+            Button {
+              id: clearTagsButton
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              visible: root.tags.length > 1
+              text: strings.t("categories.clear")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.saveSetting("tags", [])
+            }
+          }
 
           PlainText {
-            id: intervalLabel
-            anchors.left: parent.left
-            anchors.leftMargin: Style.space(4)
-            text: strings.t("setting.interval")
-            font.pixelSize: Style.font.subtitle
-          }
-          PlainText {
-            anchors.right: parent.right
-            anchors.baseline: intervalLabel.baseline
-            text: root.formatInterval(root.intervalSteps[Math.round(intervalSlider.liveValue)] || root.intervalMinutes)
+            width: parent.width
+            leftPadding: Style.space(4)
+            rightPadding: Style.space(4)
+            text: root.tags.length === 0 ? strings.t("categories.any")
+              : root.tags.length >= root.maxTags ? strings.t("categories.full").arg(Commons.I18n.formatNumber(root.maxTags))
+              : strings.t("categories.some")
             color: root.muted
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          // The chosen ones; click to take one out.
+          Flow {
+            width: parent.width
+            visible: root.tags.length > 0
+            spacing: Style.space(4)
+            // A new chip row pushes the results down.
+            onHeightChanged: Qt.callLater(root.revealSearch)
+
+            Repeater {
+              model: root.tags
+              Button {
+                required property var modelData
+                iconText: "󰅖"
+                text: modelData.name
+                tooltipText: strings.t("categories.remove")
+                selected: true
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.toggleTag(modelData)
+              }
+            }
+          }
+
+          TextField {
+            id: categoryField
+            width: parent.width
+            foreground: root.foreground
+            placeholderText: strings.t("categories.placeholder")
+            maximumLength: 64
+            onTextChanged: searchDebounce.restart()
+            onActiveFocusChanged: if (activeFocus) Qt.callLater(root.revealSearch)
+            // Enter picks the best match.
+            onAccepted: if (root.resultsCurrent && root.visibleResults.length > 0) root.toggleTag(root.visibleResults[0])
+            Keys.onEscapePressed: {
+              if (text !== "") root.clearSearch()
+              else root.close()
+            }
+          }
+
+          PlainText {
+            id: searchStatusText
+            width: parent.width
+            visible: text !== ""
+            onVisibleChanged: Qt.callLater(root.revealSearch)
+            leftPadding: Style.space(4)
+            rightPadding: Style.space(4)
+            text: root.searchStatus
+            color: root.searchError !== "" && root.resultsCurrent ? Commons.Color.urgent : root.muted
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          ListView {
+            id: resultsList
+            width: parent.width
+            visible: root.searchTerm.length >= root.minSearchLength && count > 0
+            // About six rows; more scroll inside the list.
+            height: visible ? Math.min(contentHeight, Style.space(240)) : 0
+            onHeightChanged: Qt.callLater(root.revealSearch)
+            clip: true
+            interactive: contentHeight > height
+            boundsBehavior: Flickable.StopAtBounds
+            model: root.visibleResults
+            opacity: root.resultsCurrent ? 1 : 0.6
+
+            delegate: Rectangle {
+              id: resultRow
+              required property var modelData
+              readonly property bool picked: root.hasTag(modelData.id)
+
+              width: ListView.view ? ListView.view.width : 0
+              implicitHeight: resultText.implicitHeight + Style.space(8)
+              height: implicitHeight
+              radius: Style.cornerRadius
+              color: resultMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent"
+
+              Column {
+                id: resultText
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(6)
+                anchors.right: resultMark.left
+                anchors.rightMargin: Style.space(6)
+                anchors.verticalCenter: parent.verticalCenter
+
+                PlainText {
+                  width: parent.width
+                  text: resultRow.modelData.name
+                  font.bold: resultRow.picked
+                  elide: Text.ElideRight
+                }
+                PlainText {
+                  width: parent.width
+                  text: [resultRow.modelData.category,
+                         strings.tn("categories.count", resultRow.modelData.count)
+                           .arg(Commons.I18n.formatNumber(resultRow.modelData.count))]
+                    .filter(function(s) { return s !== "" }).join("  ·  ")
+                  color: root.muted
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+              }
+
+              PlainText {
+                id: resultMark
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: resultRow.picked ? "✓" : "+"
+                color: resultRow.picked ? Commons.Color.accent : root.muted
+                font.pixelSize: Style.font.subtitle
+              }
+
+              MouseArea {
+                id: resultMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.toggleTag(resultRow.modelData)
+              }
+            }
           }
         }
 
-        PanelSlider {
-          id: intervalSlider
+        SettingRow {
+          label: strings.t("setting.purity")
+          description: root.purity.indexOf("nsfw") >= 0 && !root.hasKey ? strings.t("setting.purityNeedsKey") : ""
+
+          Repeater {
+            model: root.purityKeys
+            Button {
+              required property string modelData
+              text: strings.t("purity." + modelData)
+              selected: root.purity.indexOf(modelData) >= 0
+              bordered: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.toggleChoice("purity", root.purity, root.purityKeys, modelData)
+            }
+          }
+        }
+
+        SettingRow {
+          label: strings.t("setting.range")
+          description: strings.t("setting.rangeHint")
+
+          Dropdown {
+            width: Style.spacing.dropdownWidth
+            showLabel: false
+            fontFamily: root.fontFamily
+            foreground: root.foreground
+            value: root.range
+            options: root.rangeKeys.map(function(k) { return { value: k, label: strings.t("range." + k) } })
+            onChanged: function(v) { if (v !== root.range) root.saveSetting("range", v) }
+          }
+        }
+
+        // ── Downloads ──
+        PanelSectionHeader {
           width: parent.width
-          bar: root.bar
-          minimum: 0
-          maximum: root.intervalSteps.length - 1
-          step: 1
-          integer: true
-          value: root.nearestStep(root.intervalMinutes)
-          // Remember where the drag is, and save it however the drag ends:
-          // PanelSlider only emits released() on a clean mouse-up (and per
-          // wheel step); if the drag is cancelled, e.g. the layer-shell
-          // window loses the pointer grab, it snaps back and emits nothing.
-          property int pendingIndex: -1
-          onMoved: function(v) { pendingIndex = Math.round(v) }
-          onReleased: function(v) {
-            pendingIndex = -1
-            root.commitInterval(Math.round(v))
-          }
-          // A normal mouse-up clears `dragging` just before it emits
-          // released(), so check one turn later, once released() has run.
-          onDraggingChanged: if (!dragging) Qt.callLater(function() {
-            if (intervalSlider.dragging || intervalSlider.pendingIndex < 0) return
-            let i = intervalSlider.pendingIndex
-            intervalSlider.pendingIndex = -1
-            root.commitInterval(i)
-          })
+          text: strings.t("section.downloads")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
         }
-      }
 
-      // ── Filters ──
-      PanelSectionHeader {
-        width: parent.width
-        text: strings.t("section.filters")
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-      }
+        SettingRow {
+          label: strings.t("setting.keepDays")
+          description: root.storageText
 
-      SettingRow {
-        label: strings.t("setting.categories")
+          Dropdown {
+            width: Style.spacing.dropdownWidth
+            showLabel: false
+            fontFamily: root.fontFamily
+            foreground: root.foreground
+            value: String(root.keepDays)
+            options: root.keepDaysOptions.map(function(d) {
+              return { value: String(d), label: strings.tn("keep.days", d).arg(Commons.I18n.formatNumber(d)) }
+            })
+            onChanged: function(v) { if (Number(v) !== root.keepDays) root.saveSetting("keepDays", Number(v)) }
+          }
+        }
 
-        Repeater {
-          model: root.categoryKeys
+        SettingRow {
+          label: strings.t("setting.clear")
+          description: strings.t("setting.clearHint")
+
           Button {
-            required property string modelData
-            text: strings.t("category." + modelData)
-            selected: root.categories.indexOf(modelData) >= 0
+            text: strings.t("action.clear")
             bordered: true
+            enabled: !cleanProc.running && !root.busy && root.storage !== null && root.storage.count > 1
             foreground: root.foreground
             fontFamily: root.fontFamily
-            onClicked: root.toggleChoice("categories", root.categories, root.categoryKeys, modelData)
+            onClicked: root.clean(0)
           }
         }
-      }
 
-      SettingRow {
-        label: strings.t("setting.purity")
-        description: root.purity.indexOf("nsfw") >= 0 && !root.hasKey ? strings.t("setting.purityNeedsKey") : ""
+        // ── API key ──
+        PanelSectionHeader {
+          width: parent.width
+          text: strings.t("section.account")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+        }
 
-        Repeater {
-          model: root.purityKeys
+        PlainText {
+          width: parent.width
+          leftPadding: Style.space(4)
+          rightPadding: Style.space(4)
+          text: root.hasKey ? strings.t("key.saved") : strings.t("key.hint")
+          color: root.muted
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        RowLayout {
+          width: parent.width
+          spacing: Style.space(6)
+
+          TextField {
+            id: keyField
+            Layout.fillWidth: true
+            password: true
+            foreground: root.foreground
+            placeholderText: root.hasKey ? strings.t("key.replace") : strings.t("key.placeholder")
+            onAccepted: if (text.trim() !== "") root.saveKey(text)
+            Keys.onEscapePressed: root.close()
+          }
+
           Button {
-            required property string modelData
-            text: strings.t("purity." + modelData)
-            selected: root.purity.indexOf(modelData) >= 0
+            text: strings.t("key.save")
             bordered: true
+            enabled: keyField.text.trim() !== "" && !setKeyProc.running
             foreground: root.foreground
             fontFamily: root.fontFamily
-            onClicked: root.toggleChoice("purity", root.purity, root.purityKeys, modelData)
+            onClicked: root.saveKey(keyField.text)
           }
-        }
-      }
 
-      SettingRow {
-        label: strings.t("setting.range")
-        description: strings.t("setting.rangeHint")
-
-        Dropdown {
-          width: Style.spacing.dropdownWidth
-          showLabel: false
-          fontFamily: root.fontFamily
-          foreground: root.foreground
-          value: root.range
-          options: root.rangeKeys.map(function(k) { return { value: k, label: strings.t("range." + k) } })
-          onChanged: function(v) { if (v !== root.range) root.saveSetting("range", v) }
-        }
-      }
-
-      // ── Downloads ──
-      PanelSectionHeader {
-        width: parent.width
-        text: strings.t("section.downloads")
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-      }
-
-      SettingRow {
-        label: strings.t("setting.keepDays")
-        description: root.storageText
-
-        Dropdown {
-          width: Style.spacing.dropdownWidth
-          showLabel: false
-          fontFamily: root.fontFamily
-          foreground: root.foreground
-          value: String(root.keepDays)
-          options: root.keepDaysOptions.map(function(d) {
-            return { value: String(d), label: strings.tn("keep.days", d).arg(Commons.I18n.formatNumber(d)) }
-          })
-          onChanged: function(v) { if (Number(v) !== root.keepDays) root.saveSetting("keepDays", Number(v)) }
-        }
-      }
-
-      SettingRow {
-        label: strings.t("setting.clear")
-        description: strings.t("setting.clearHint")
-
-        Button {
-          text: strings.t("action.clear")
-          bordered: true
-          enabled: !cleanProc.running && !root.busy && root.storage !== null && root.storage.count > 1
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          onClicked: root.clean(0)
-        }
-      }
-
-      // ── API key ──
-      PanelSectionHeader {
-        width: parent.width
-        text: strings.t("section.account")
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-      }
-
-      PlainText {
-        width: parent.width
-        leftPadding: Style.space(4)
-        rightPadding: Style.space(4)
-        text: root.hasKey ? strings.t("key.saved") : strings.t("key.hint")
-        color: root.muted
-        font.pixelSize: Style.font.caption
-        wrapMode: Text.WordWrap
-      }
-
-      RowLayout {
-        width: parent.width
-        spacing: Style.space(6)
-
-        TextField {
-          id: keyField
-          Layout.fillWidth: true
-          password: true
-          foreground: root.foreground
-          placeholderText: root.hasKey ? strings.t("key.replace") : strings.t("key.placeholder")
-          onAccepted: if (text.trim() !== "") root.saveKey(text)
-          Keys.onEscapePressed: root.close()
-        }
-
-        Button {
-          text: strings.t("key.save")
-          bordered: true
-          enabled: keyField.text.trim() !== "" && !setKeyProc.running
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          onClicked: root.saveKey(keyField.text)
-        }
-
-        PanelActionButton {
-          visible: root.hasKey
-          iconText: "\uf1f8"
-          tooltipText: strings.t("key.remove")
-          foreground: root.foreground
-          hoverColor: Commons.Color.urgent
-          enabled: !setKeyProc.running
-          onClicked: root.saveKey("")
+          PanelActionButton {
+            visible: root.hasKey
+            iconText: "\uf1f8"
+            tooltipText: strings.t("key.remove")
+            foreground: root.foreground
+            hoverColor: Commons.Color.urgent
+            enabled: !setKeyProc.running
+            onClicked: root.saveKey("")
+          }
         }
       }
     }

@@ -2,11 +2,19 @@
 # Fetch a random toplist wallpaper from wallhaven.cc and set it as the
 # Omarchy background.
 #
-#   wallhaven-fetch next <categories> <purity> <range>
-#       categories: 3 bits general/anime/people, e.g. 110
+#   wallhaven-fetch next <categories> <purity> <range> [tags]
+#       categories: 3 bits general/anime/people, e.g. 110 (the panel sends 111)
 #       purity:     3 bits sfw/sketchy/nsfw,     e.g. 100
 #       range:      1d | 3d | 1w | 1M | 3M | 6M | 1y
+#       tags:       optional comma-separated wallhaven tag ids, e.g. 37,711.
+#                   Each wallpaper then comes from one of them, picked at
+#                   random; a tag with nothing new in the toplist range
+#                   falls back to its most favorited wallpapers of all time.
 #     Prints the chosen wallpaper as one JSON line on success.
+#
+#   wallhaven-fetch tags <term>
+#       Searches wallhaven's tags by name and prints a JSON array of
+#       {id, name, category, count, purity}, best match first.
 #
 #   wallhaven-fetch clean <days>
 #       Deletes downloaded wallpapers last used more than <days> days ago
@@ -24,6 +32,7 @@ set -euo pipefail
 umask 077
 
 API="https://wallhaven.cc/api/v1/search"
+TAG_SEARCH="https://wallhaven.cc/tag/search"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-wallhaven"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-wallhaven"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-wallhaven"
@@ -86,28 +95,24 @@ cmd_set_key() {
   chmod 600 "$KEY_FILE"
 }
 
-cmd_next() {
-  local categories=${1:-} purity=${2:-} range=${3:-}
-  [[ $categories =~ ^[01]{3}$ && $categories != 000 ]] || fail bad-args "categories: $categories"
-  [[ $purity =~ ^[01]{3}$ && $purity != 000 ]] || fail bad-args "purity: $purity"
-  [[ $range =~ ^(1d|3d|1w|1M|3M|6M|1y)$ ]] || fail bad-args "range: $range"
-  if [[ ${purity:2:1} == 1 ]] && ! read_key >/dev/null; then
-    fail nsfw-needs-key
-  fi
-
-  mkdir -p "$STATE_DIR" "$DATA_DIR"
-  exec 9>"$STATE_DIR/lock"
-  flock -n 9 || fail busy
-
-  local query="categories=$categories&purity=$purity&sorting=toplist&topRange=$range"
-  local first last_page page json
+# search <query>: one API search. Sets CANDIDATES to the wallpapers (TSV) on
+# a random page of it, empty when it has none, and TAG to the tag name an
+# id: search resolved to. Returns 1 with SEARCH_ERROR set when the API
+# can't be reached, so the caller decides whether that is fatal.
+CANDIDATES="" TAG="" SEARCH_ERROR=""
+search() {
+  local query=$1 first last_page page json
+  CANDIDATES="" TAG=""
   # curl 6/7: can't resolve or connect, i.e. probably no network at all.
   first=$(api_get "$API?$query&page=1") || {
-    case $? in 6 | 7) fail offline ;; *) fail network ;; esac
+    case $? in 6 | 7) SEARCH_ERROR=offline ;; *) SEARCH_ERROR=network ;; esac
+    return 1
   }
   last_page=$(jq -r '.meta.last_page // 0' <<<"$first" 2>/dev/null) || fail bad-response
   [[ $last_page =~ ^[0-9]+$ ]] || fail bad-response
-  (( last_page > 0 )) || fail no-results
+  TAG=$(jq -r '.meta.query | objects | .tag // empty | strings
+    | gsub("[[:cntrl:]]"; "") | .[0:80]' <<<"$first" 2>/dev/null) || TAG=""
+  (( last_page > 0 )) || return 0
   (( last_page > MAX_PAGE )) && last_page=$MAX_PAGE
 
   page=$(( RANDOM % last_page + 1 ))
@@ -119,8 +124,7 @@ cmd_next() {
 
   # Candidates as TSV, filtered to well-formed ids and image URLs on the
   # wallhaven CDN; anything else in the response is ignored.
-  local candidates
-  candidates=$(jq -r '
+  CANDIDATES=$(jq -r '
     .data[]? | select(type == "object")
     | [ (.id // ""), (.path // ""), (.resolution // ""), (.category // ""),
         (.purity // ""), ((.file_size // 0) | tostring) ] | @tsv' <<<"$json" 2>/dev/null |
@@ -129,14 +133,65 @@ cmd_next() {
       $2 ~ /^https:\/\/w\.wallhaven\.cc\/full\/[a-z0-9]{2}\/wallhaven-[a-z0-9]{4,12}\.(jpg|png)$/ &&
       $3 ~ /^[0-9]{2,5}x[0-9]{2,5}$/ &&
       $6 ~ /^[0-9]+$/ && $6 + 0 <= '"$MAX_BYTES"'
-    ') || true
-  [[ -n $candidates ]] || fail no-results
+    ') || CANDIDATES=""
+  return 0
+}
 
-  # Prefer wallpapers not shown recently; fall back to anything.
-  local fresh=$candidates
-  if [[ -s $HISTORY_FILE ]]; then
-    fresh=$(grep -v -F -w -f "$HISTORY_FILE" <<<"$candidates" || true)
-    [[ -n $fresh ]] || fresh=$candidates
+cmd_next() {
+  local categories=${1:-} purity=${2:-} range=${3:-} tags=${4:-}
+  [[ $categories =~ ^[01]{3}$ && $categories != 000 ]] || fail bad-args "categories: $categories"
+  [[ $purity =~ ^[01]{3}$ && $purity != 000 ]] || fail bad-args "purity: $purity"
+  [[ $range =~ ^(1d|3d|1w|1M|3M|6M|1y)$ ]] || fail bad-args "range: $range"
+  [[ -z $tags || $tags =~ ^[0-9]{1,10}(,[0-9]{1,10}){0,49}$ ]] || fail bad-args "tags: $tags"
+  if [[ ${purity:2:1} == 1 ]] && ! read_key >/dev/null; then
+    fail nsfw-needs-key
+  fi
+
+  mkdir -p "$STATE_DIR" "$DATA_DIR"
+  exec 9>"$STATE_DIR/lock"
+  flock -n 9 || fail busy
+
+  local filters="categories=$categories&purity=$purity"
+  local toplist="sorting=toplist&topRange=$range"
+  local queries=() id
+  if [[ -n $tags ]]; then
+    # A random one of the chosen tags (exact tag search). A small or niche
+    # tag often has nothing in the toplist range, so each falls back to its
+    # all-time favorites, then to another tag; at most 3 tags, to stay well
+    # inside the API's 45 requests a minute.
+    for id in $(tr ',' '\n' <<<"$tags" | sort -u | shuf -n 3); do
+      queries+=("q=id:$id&$filters&$toplist" "q=id:$id&$filters&sorting=favorites")
+    done
+  else
+    queries=("$filters&$toplist")
+  fi
+
+  # Prefer wallpapers not shown recently: the first search that has one
+  # wins. Failing that, anything from the first search with results.
+  local query fresh="" tag="" fallback="" fallback_tag=""
+  for query in "${queries[@]}"; do
+    if ! search "$query"; then
+      # A later search failing (rate limit, a dropped connection) still
+      # leaves the earlier results to choose from.
+      [[ -n $fallback ]] && break
+      fail "$SEARCH_ERROR"
+    fi
+    [[ -n $CANDIDATES ]] || continue
+    if [[ -z $fallback ]]; then
+      fallback=$CANDIDATES fallback_tag=$TAG
+    fi
+    fresh=$CANDIDATES
+    if [[ -s $HISTORY_FILE ]]; then
+      fresh=$(grep -v -F -w -f "$HISTORY_FILE" <<<"$CANDIDATES" || true)
+    fi
+    if [[ -n $fresh ]]; then
+      tag=$TAG
+      break
+    fi
+  done
+  if [[ -z $fresh ]]; then
+    [[ -n $fallback ]] || fail no-results
+    fresh=$fallback tag=$fallback_tag
   fi
 
   local pick id path resolution category item_purity
@@ -170,8 +225,8 @@ cmd_next() {
   current=$(jq -cn \
     --arg id "$id" --arg file "$target" --arg url "https://wallhaven.cc/w/$id" \
     --arg resolution "$resolution" --arg category "$category" --arg purity "$item_purity" \
-    --argjson time "$(date +%s)" \
-    '{id: $id, file: $file, url: $url, resolution: $resolution, category: $category, purity: $purity, time: $time}')
+    --arg tag "$tag" --argjson time "$(date +%s)" \
+    '{id: $id, file: $file, url: $url, resolution: $resolution, category: $category, purity: $purity, tag: $tag, time: $time}')
   printf '%s\n' "$current" >"$CURRENT_FILE.tmp"
   mv -f "$CURRENT_FILE.tmp" "$CURRENT_FILE"
   prune -1
@@ -220,10 +275,48 @@ cmd_clean() {
   printf '{"count":%d,"bytes":%d}\n' "$count" "$bytes"
 }
 
+# The API has no tag search, so this reads the website's tag search page
+# (https://wallhaven.cc/tag/search?q=...). It is fetched without the API
+# key and parsed strictly: a tag the pattern doesn't match is skipped, and
+# every field is validated before it reaches the panel, which shows them as
+# plain text.
+cmd_tags() {
+  local term
+  term=$(printf '%s' "${1:-}" | LC_ALL=C tr -d '\000-\037\177' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+  (( ${#term} >= 1 && ${#term} <= 64 )) || fail bad-args "term: $term"
+
+  local html
+  html=$(curl "${CURL_OPTS[@]}" --max-filesize $((4 * 1024 * 1024)) --max-time 20 \
+    -- "$TAG_SEARCH?q=$(jq -rn --arg q "$term" '$q | @uri')") || {
+    case $? in 6 | 7) fail offline ;; *) fail network ;; esac
+  }
+
+  # One tag per line: id, name, purity, category, wallpaper count.
+  LC_ALL=C tr '\r\n' '  ' <<<"$html" |
+    sed 's/<div class="taglist-tagmain">/\n@@TAG@@/g' |
+    sed -nE 's/^@@TAG@@<span class="taglist-name"><a class="(sfw|sketchy|nsfw)" href="https:\/\/wallhaven\.cc\/tag\/([0-9]{1,10})" title="([^"<>]{1,120})" *>.*<span class="taglist-category"><a href="https:\/\/wallhaven\.cc\/tags\/[0-9]{1,6}">([^"<>]{0,80})<\/a>.*title="Tagged Wallpapers"><\/i>&nbsp;([0-9,]{1,15}).*$/\2\t\3\t\1\t\4\t\5/p' |
+    jq -R -s -c --arg term "$term" '
+      def unhtml:
+        gsub("&quot;"; "\"") | gsub("&lt;"; "<") | gsub("&gt;"; ">")
+        | gsub("&#(?<n>[0-9]{1,7});"; [.n | tonumber
+            | if . > 31 and . < 1114112 and (. < 55296 or . > 57343) then . else 65533 end] | implode)
+        | gsub("&amp;"; "&");
+      ($term | ascii_downcase) as $t
+      | [ split("\n")[] | select(length > 0) | split("\t") | select(length == 5)
+          | { id: (.[0] | tonumber), name: (.[1] | unhtml | gsub("[[:cntrl:]]"; "")),
+              purity: .[2], category: (.[3] | unhtml | gsub("[[:cntrl:]]"; "")),
+              count: (.[4] | gsub(","; "") | tonumber) }
+          | select(.id > 0 and .count > 0 and (.name | length) > 0) ]
+      # The exact name first, then the tags with the most wallpapers.
+      | sort_by([(if (.name | ascii_downcase) == $t then 0 else 1 end), -.count])
+      | .[:30]'
+}
+
 case "${1:-}" in
   next) shift; cmd_next "$@" ;;
+  tags) shift; cmd_tags "$@" ;;
   clean) shift; cmd_clean "$@" ;;
   set-key) cmd_set_key ;;
   has-key) read_key >/dev/null ;;
-  *) echo "usage: wallhaven-fetch next <categories> <purity> <range> | clean <days> | set-key | has-key" >&2; exit 2 ;;
+  *) echo "usage: wallhaven-fetch next <categories> <purity> <range> [tags] | tags <term> | clean <days> | set-key | has-key" >&2; exit 2 ;;
 esac

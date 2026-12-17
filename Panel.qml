@@ -474,6 +474,14 @@ Item {
       last.mapToItem(column, 0, last.height).y + Style.space(4))
   }
 
+  // A pick from the search results. Adding one clears the search, ready to
+  // type the next; taking one out leaves the results up.
+  function pickResult(tag) {
+    var adding = !root.hasTag(tag.id) && root.tags.length < root.maxTags
+    root.toggleTag(tag)
+    if (adding) root.clearSearch()
+  }
+
   function clearSearch() {
     searchDebounce.stop()
     categoryField.text = ""
@@ -949,7 +957,7 @@ Item {
             onTextChanged: searchDebounce.restart()
             onActiveFocusChanged: if (activeFocus) Qt.callLater(root.revealSearch)
             // Enter picks the best match.
-            onAccepted: if (root.resultsCurrent && root.visibleResults.length > 0) root.toggleTag(root.visibleResults[0])
+            onAccepted: if (root.resultsCurrent && root.visibleResults.length > 0) root.pickResult(root.visibleResults[0])
             Keys.onEscapePressed: {
               if (text !== "") root.clearSearch()
               else root.close()
@@ -1034,7 +1042,7 @@ Item {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.toggleTag(resultRow.modelData)
+                onClicked: root.pickResult(resultRow.modelData)
               }
             }
           }

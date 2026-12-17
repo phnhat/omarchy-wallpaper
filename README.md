@@ -28,7 +28,8 @@ total size, with a **Clear now** button.
 Type in **Search categories** (e.g. `nature`, `space`, `cyberpunk`, `cars`)
 to search wallhaven's tags; the results show each tag's wallhaven category
 and how many wallpapers it has. Click a result (or press **Enter** for the
-top one) to add it, and click it again or its chip to take it out. Pick as
+top one) to add it; the search clears, ready for the next. Click its chip
+to take it out. Pick as
 many as you like: each new wallpaper then comes from one of them, picked at
 random. With none picked, wallpapers come from anywhere. Changing the
 categories applies from the next wallpaper on; press **N** for one now.

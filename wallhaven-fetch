@@ -41,6 +41,9 @@ HISTORY_FILE="$STATE_DIR/history"
 CURRENT_FILE="$STATE_DIR/current.json"
 KEEP_FILES=20        # downloaded wallpapers kept on disk
 KEEP_HISTORY=300     # ids remembered to avoid repeats
+TAG_CACHE_FILE="$STATE_DIR/tag-categories"
+TAG_CACHE_DAYS=30    # how long a tag's wallpaper categories are trusted
+TAG_SHARE=20         # percent of a tag's wallpapers a category needs to stay
 MAX_PAGE=40          # deepest toplist page to sample from
 MAX_BYTES=$((60 * 1024 * 1024))
 
@@ -137,6 +140,71 @@ search() {
   return 0
 }
 
+# try_search <query>: one search for cmd_next, which prefers wallpapers not
+# shown recently. Returns 0 once a search has some (in FRESH, found through
+# tag FRESH_TAG). Otherwise keeps the first search with any results as
+# FALLBACK (FALLBACK_TAG) and returns 1 to keep looking, or 2 when the API
+# failed after such a search (rate limit, dropped connection), to stop
+# asking and use it.
+FRESH="" FRESH_TAG="" FALLBACK="" FALLBACK_TAG=""
+try_search() {
+  if ! search "$1"; then
+    [[ -n $FALLBACK ]] && return 2
+    fail "$SEARCH_ERROR"
+  fi
+  [[ -n $CANDIDATES ]] || return 1
+  if [[ -z $FALLBACK ]]; then
+    FALLBACK=$CANDIDATES FALLBACK_TAG=$TAG
+  fi
+  FRESH=$CANDIDATES
+  if [[ -s $HISTORY_FILE ]]; then
+    FRESH=$(grep -v -F -w -f "$HISTORY_FILE" <<<"$CANDIDATES" || true)
+  fi
+  [[ -n $FRESH ]] || return 1
+  FRESH_TAG=$TAG
+}
+
+# tag_categories <id> <categories> <purity>: the wallpaper categories (3
+# bits, within <categories>) that a tag's wallpapers mostly belong to.
+# Wallhaven tags are loose: anime fan art with a glitch effect is tagged
+# "abstract" too, so searching by tag alone mixes in other kinds of
+# wallpaper. A category holding under TAG_SHARE percent of the tag's
+# wallpapers is left out: "abstract" keeps General, "Genshin Impact"
+# Anime, "women outdoors" People. Counted with three API requests, then
+# cached for TAG_CACHE_DAYS. Prints <categories> when it can't tell.
+tag_categories() {
+  local id=$1 given=$2 purity=$3 now line bits="" c n total=0 i out=""
+  local counts=()
+  now=$(date +%s)
+  line=$(grep -m 1 "^$id $purity " "$TAG_CACHE_FILE" 2>/dev/null || true)
+  if [[ $line =~ ^[0-9]+\ [01]{3}\ ([01]{3})\ ([0-9]+)$ ]] &&
+    (( now - BASH_REMATCH[2] < TAG_CACHE_DAYS * 86400 )); then
+    bits=${BASH_REMATCH[1]}
+  else
+    for c in 100 010 001; do
+      n=$(api_get "$API?q=id:$id&categories=$c&purity=$purity" 2>/dev/null |
+        jq -r '.meta.total // empty' 2>/dev/null) || n=""
+      if [[ ! $n =~ ^[0-9]+$ ]]; then
+        echo "$given"
+        return 0
+      fi
+      counts+=("$n")
+      total=$((total + n))
+    done
+    for i in 0 1 2; do
+      if (( total == 0 || counts[i] * 100 >= total * TAG_SHARE )); then bits+=1; else bits+=0; fi
+    done
+    { grep -v "^$id $purity " "$TAG_CACHE_FILE" 2>/dev/null || true; echo "$id $purity $bits $now"; } |
+      tail -n 1000 >"$TAG_CACHE_FILE.tmp" && mv -f "$TAG_CACHE_FILE.tmp" "$TAG_CACHE_FILE"
+  fi
+  for i in 0 1 2; do
+    if [[ ${bits:i:1} == 1 && ${given:i:1} == 1 ]]; then out+=1; else out+=0; fi
+  done
+  # Nothing in common with what was asked for: don't narrow it.
+  [[ $out == 000 ]] && out=$given
+  echo "$out"
+}
+
 cmd_next() {
   local categories=${1:-} purity=${2:-} range=${3:-} tags=${4:-}
   [[ $categories =~ ^[01]{3}$ && $categories != 000 ]] || fail bad-args "categories: $categories"
@@ -151,47 +219,27 @@ cmd_next() {
   exec 9>"$STATE_DIR/lock"
   flock -n 9 || fail busy
 
-  local filters="categories=$categories&purity=$purity"
-  local toplist="sorting=toplist&topRange=$range"
-  local queries=() id
-  if [[ -n $tags ]]; then
-    # A random one of the chosen tags (exact tag search). A small or niche
-    # tag often has nothing in the toplist range, so each falls back to its
+  local toplist="sorting=toplist&topRange=$range" rc=1 id cats sorting
+  if [[ -z $tags ]]; then
+    try_search "categories=$categories&purity=$purity&$toplist" && rc=0 || rc=$?
+  else
+    # A random one of the chosen tags (exact tag search), in the kinds of
+    # wallpaper it mostly has (see tag_categories). A small or niche tag
+    # often has nothing in the toplist range, so each falls back to its
     # all-time favorites, then to another tag; at most 3 tags, to stay well
     # inside the API's 45 requests a minute.
     for id in $(tr ',' '\n' <<<"$tags" | sort -u | shuf -n 3); do
-      queries+=("q=id:$id&$filters&$toplist" "q=id:$id&$filters&sorting=favorites")
+      cats=$(tag_categories "$id" "$categories" "$purity") || cats=$categories
+      for sorting in "$toplist" "sorting=favorites"; do
+        try_search "q=id:$id&categories=$cats&purity=$purity&$sorting" && rc=0 || rc=$?
+        (( rc == 1 )) || break 2
+      done
     done
-  else
-    queries=("$filters&$toplist")
   fi
-
-  # Prefer wallpapers not shown recently: the first search that has one
-  # wins. Failing that, anything from the first search with results.
-  local query fresh="" tag="" fallback="" fallback_tag=""
-  for query in "${queries[@]}"; do
-    if ! search "$query"; then
-      # A later search failing (rate limit, a dropped connection) still
-      # leaves the earlier results to choose from.
-      [[ -n $fallback ]] && break
-      fail "$SEARCH_ERROR"
-    fi
-    [[ -n $CANDIDATES ]] || continue
-    if [[ -z $fallback ]]; then
-      fallback=$CANDIDATES fallback_tag=$TAG
-    fi
-    fresh=$CANDIDATES
-    if [[ -s $HISTORY_FILE ]]; then
-      fresh=$(grep -v -F -w -f "$HISTORY_FILE" <<<"$CANDIDATES" || true)
-    fi
-    if [[ -n $fresh ]]; then
-      tag=$TAG
-      break
-    fi
-  done
-  if [[ -z $fresh ]]; then
-    [[ -n $fallback ]] || fail no-results
-    fresh=$fallback tag=$fallback_tag
+  local fresh=$FRESH tag=$FRESH_TAG
+  if (( rc != 0 )); then
+    [[ -n $FALLBACK ]] || fail no-results
+    fresh=$FALLBACK tag=$FALLBACK_TAG
   fi
 
   local pick id path resolution category item_purity

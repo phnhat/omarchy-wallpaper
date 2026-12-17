@@ -33,6 +33,12 @@ many as you like: each new wallpaper then comes from one of them, picked at
 random. With none picked, wallpapers come from anywhere. Changing the
 categories applies from the next wallpaper on; press **N** for one now.
 
+Wallhaven tags are loose (anime fan art with a glitch effect is tagged
+"abstract" too), so each category only brings wallpapers of the kinds it
+mostly has: General, Anime, or People, whichever holds at least 20% of its
+wallpapers. "abstract" and "nature" stay General, "Genshin Impact" Anime,
+"women outdoors" People.
+
 Tags outside your purity filter are left out of the results. A small tag
 may have nothing in the toplist range; it then falls back to its most
 favorited wallpapers of all time.
@@ -107,7 +113,9 @@ The panel saves settings on the widget's entry in
   (`sorting=toplist&topRange=<range>`), picks a random wallpaper from a random
   page while skipping the last 300 it showed, downloads it, and sets it with
   `omarchy theme bg set`. With categories picked, it searches one of them at
-  random by exact tag (`q=id:<tag>`), falling back to that tag's all-time
+  random by exact tag (`q=id:<tag>`), limited to the wallpaper categories
+  holding at least 20% of that tag's wallpapers (counted with three API
+  requests, cached for 30 days), falling back to that tag's all-time
   favorites, then to another tag (at most 3), when the toplist has nothing new.
 - The API has no tag search, so the category search reads wallhaven's tag
   search page (`https://wallhaven.cc/tag/search?q=...`) through
@@ -134,7 +142,7 @@ The panel saves settings on the widget's entry in
 | Path                                         | Contents                                   |
 |----------------------------------------------|--------------------------------------------|
 | `~/.local/share/omarchy-wallhaven/`          | downloaded wallpapers (see cleanup below)  |
-| `~/.local/state/omarchy-wallhaven/`          | current wallpaper and recent history       |
+| `~/.local/state/omarchy-wallhaven/`          | current wallpaper, recent history, and each category's wallpaper kinds |
 | `~/.config/omarchy-wallhaven/apikey`         | your API key, if set                       |
 
 ### Cleanup
